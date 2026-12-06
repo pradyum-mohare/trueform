@@ -8,6 +8,7 @@ from typing import List
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -22,7 +23,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from trueform.config import EXERCISES
+from trueform.config import EXERCISE_ORDER, EXERCISES
+from trueform.services.csv_exporter import export_user_telemetry_csv
 from trueform.services.database import (
     Database,
     IssueSnapshotRow,
@@ -31,6 +33,7 @@ from trueform.services.database import (
 )
 from trueform.services.recommendations import generate_recommendations
 from trueform.services.report_exporter import export_session_report_html
+from trueform.ui.widgets import MultiSessionProgressChart
 
 
 class HistoryAndRecommendationsView(QWidget):
@@ -59,14 +62,26 @@ class HistoryAndRecommendationsView(QWidget):
         self.export_btn.setObjectName("PrimaryBtn")
         self.export_btn.clicked.connect(self._export_selected_report)
 
+        self.csv_btn = QPushButton("Export CSV Telemetry")
+        self.csv_btn.clicked.connect(self._export_csv_telemetry)
+
         refresh_btn = QPushButton("Refresh Analytics")
         refresh_btn.clicked.connect(self.refresh)
 
         header.addWidget(title)
         header.addStretch()
+        header.addWidget(self.csv_btn)
         header.addWidget(self.export_btn)
         header.addWidget(refresh_btn)
         root.addLayout(header)
+
+        self.milestones_lbl = QLabel("Personal Bests & Streaks: Complete a workout to start building streaks!")
+        self.milestones_lbl.setStyleSheet(
+            "background-color: #1A2330; border: 1px solid #2D3B4E; border-radius: 10px; "
+            "padding: 8px 14px; color: #FFD580; font-weight: 600;"
+        )
+        self.milestones_lbl.setWordWrap(True)
+        root.addWidget(self.milestones_lbl)
 
         self.trend_banner = QLabel("Complete and save a workout to track improvement across sessions.")
         self.trend_banner.setStyleSheet(
@@ -75,6 +90,27 @@ class HistoryAndRecommendationsView(QWidget):
         )
         self.trend_banner.setWordWrap(True)
         root.addWidget(self.trend_banner)
+
+        # Multi-session progress chart + exercise filter
+        chart_card = QFrame()
+        chart_card.setObjectName("Card")
+        chart_lay = QVBoxLayout(chart_card)
+        chart_lay.setContentsMargins(12, 10, 12, 10)
+        chart_hdr = QHBoxLayout()
+        chart_lbl = QLabel("Multi-Session Progress Trend")
+        chart_lbl.setObjectName("CoachTitle")
+        self.trend_ex_combo = QComboBox()
+        self.trend_ex_combo.addItem("All Exercises", None)
+        for k in EXERCISE_ORDER:
+            self.trend_ex_combo.addItem(EXERCISES[k].display_name, k)
+        self.trend_ex_combo.currentIndexChanged.connect(self._refresh_trend_chart)
+        chart_hdr.addWidget(chart_lbl)
+        chart_hdr.addStretch()
+        chart_hdr.addWidget(self.trend_ex_combo)
+        self.multi_chart = MultiSessionProgressChart()
+        chart_lay.addLayout(chart_hdr)
+        chart_lay.addWidget(self.multi_chart)
+        root.addWidget(chart_card, stretch=2)
 
         # History table
         self.table = QTableWidget(0, 7)
@@ -143,9 +179,23 @@ class HistoryAndRecommendationsView(QWidget):
         self.refresh()
 
     def refresh(self) -> None:
-        """Reload workout sessions, error breakdown, and recommendations from SQLite."""
+        """Reload workout sessions, milestones, charts, and recommendations from SQLite."""
         if self.user is None:
             return
+        m = self.db.get_user_milestones(self.user.user_id)
+        if m.total_sessions > 0:
+            pbs = ", ".join(
+                f"{EXERCISES[ex].display_name if ex in EXERCISES else ex}: {sc:.0f}%"
+                for ex, sc in m.personal_bests.items()
+            )
+            self.milestones_lbl.setText(
+                f"Sessions: {m.total_sessions}  |  Total Clean Reps: {m.total_clean_reps}/{m.total_reps}  |  "
+                f"Best Clean Streak: {m.best_clean_streak}  |  Active Day Streak: {m.workout_day_streak}d  |  PBs: {pbs}"
+            )
+        else:
+            self.milestones_lbl.setText("Personal Bests & Streaks: Save your first workout to unlock milestones!")
+
+        self._refresh_trend_chart()
         self._sessions = self.db.get_user_sessions(self.user.user_id, limit=40)
         self.table.setRowCount(len(self._sessions))
         for row_idx, s in enumerate(self._sessions):
@@ -242,6 +292,24 @@ class HistoryAndRecommendationsView(QWidget):
             self,
             "Report Card Exported",
             f"Saved shareable HTML Report Card to:\n{report_path}",
+        )
+
+    def _refresh_trend_chart(self) -> None:
+        if self.user is None:
+            return
+        ex_key = self.trend_ex_combo.currentData()
+        series = self.db.get_exercise_trend_series(self.user.user_id, exercise=ex_key, limit=20)
+        self.multi_chart.set_series(series)
+
+    def _export_csv_telemetry(self) -> None:
+        if self.user is None or not self._sessions:
+            QMessageBox.information(self, "No Data", "Save at least one workout session before exporting CSV telemetry.")
+            return
+        csv_path = export_user_telemetry_csv(self.db, self.user)
+        QMessageBox.information(
+            self,
+            "CSV Telemetry Exported",
+            f"Exported raw rep angles, tempos, and issues to:\n{csv_path}",
         )
 
     def _on_rec_activated(self, item: QListWidgetItem) -> None:

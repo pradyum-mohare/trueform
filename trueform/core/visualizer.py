@@ -265,3 +265,70 @@ def draw_pose_overlay(
         cv2.LINE_AA,
     )
     return out
+
+
+def render_reference_guide_frame(
+    exercise: str,
+    phase: str,
+    phase_tick: int = 0,
+    width: int = 320,
+    height: int = 240,
+) -> np.ndarray:
+    """Render a side-by-side phase-synced ideal-form reference skeleton."""
+    from trueform.core.explainable_engine import generate_demo_landmarks
+
+    lower = phase.lower()
+    if "bottom" in lower or "peak" in lower:
+        phase_t = 0.50
+    elif "descending" in lower or "lowering" in lower or "curling" in lower:
+        phase_t = 0.30
+    elif "ascending" in lower or "pressing" in lower or "rising" in lower:
+        phase_t = 0.72
+    elif "holding" in lower:
+        phase_t = 0.50
+    else:
+        # Gentle breathing preview loop when standing/ready
+        phase_t = (phase_tick % 48) / 48.0
+
+    lms = generate_demo_landmarks(exercise, phase_t, fault_mode=False)
+    canvas = create_demo_canvas(width, height)
+
+    def to_px(name: str) -> Tuple[int, int]:
+        lm = lms[LANDMARK_INDEX[name]]
+        return int(lm.x * width), int(lm.y * height)
+
+    guide_color = (180, 245, 130)
+    for a_name, b_name in SKELETON_CONNECTIONS:
+        cv2.line(canvas, to_px(a_name), to_px(b_name), guide_color, 3, cv2.LINE_AA)
+    cv2.circle(canvas, to_px("nose"), 8, guide_color, 2, cv2.LINE_AA)
+
+    for j_name in (
+        "left_shoulder", "right_shoulder", "left_elbow", "right_elbow",
+        "left_wrist", "right_wrist", "left_hip", "right_hip",
+        "left_knee", "right_knee", "left_ankle", "right_ankle",
+    ):
+        cv2.circle(canvas, to_px(j_name), 4, (240, 250, 245), -1, cv2.LINE_AA)
+
+    cv2.rectangle(canvas, (0, 0), (width, 32), (18, 28, 34), -1)
+    ex_disp = EXERCISES[exercise].display_name if exercise in EXERCISES else exercise
+    cv2.putText(
+        canvas,
+        f"IDEAL GUIDE: {ex_disp.upper()}",
+        (10, 21),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.50,
+        (130, 240, 200),
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        canvas,
+        f"Phase: {phase[:22]}",
+        (10, height - 10),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.44,
+        (195, 215, 230),
+        1,
+        cv2.LINE_AA,
+    )
+    return canvas

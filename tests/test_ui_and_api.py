@@ -23,7 +23,7 @@ def test_mainwindow_guided_demo_flow(tmp_path: Path) -> None:
     db = Database(db_path=tmp_path / "ui_test.db")
     auth = AuthService(db)
     user = auth.ensure_demo_user()
-    detector = PoseDetector()
+    detector = PoseDetector(lazy=True)
     voice = VoiceCoach(enabled=False)
 
     win = MainWindow(db=db, auth_service=auth, user=user, pose_detector=detector, voice_coach=voice)

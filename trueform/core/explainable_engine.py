@@ -115,6 +115,11 @@ class FrameAnalysis:
     fatigue_insight: Optional[FatigueDriftInsight] = None
     cue_stats: List[CueEffectivenessStat] = field(default_factory=list)
     is_worst_moment: bool = False
+    symmetry_pct: float = 100.0
+    symmetry_bias: float = 0.0  # -1.0 (left bias) .. 0.0 (balanced) .. +1.0 (right bias)
+    symmetry_label: str = "Balanced (100%)"
+    clean_streak: int = 0
+    best_clean_streak: int = 0
 
 
 class ImprovementTracker:
@@ -152,6 +157,28 @@ class ImprovementTracker:
         if not self.reps:
             return 100.0
         return sum(r.form_score for r in self.reps) / len(self.reps)
+
+    def current_clean_streak(self) -> int:
+        """Return consecutive clean reps ending at the latest rep."""
+        streak = 0
+        for rep in reversed(self.reps):
+            if rep.is_clean:
+                streak += 1
+            else:
+                break
+        return streak
+
+    def best_clean_streak(self) -> int:
+        """Return longest consecutive clean-rep streak in this session."""
+        best = 0
+        cur = 0
+        for rep in self.reps:
+            if rep.is_clean:
+                cur += 1
+                best = max(best, cur)
+            else:
+                cur = 0
+        return best
 
     def issue_counts(self) -> Dict[str, int]:
         """Return total occurrences per issue code."""
@@ -377,6 +404,7 @@ class ExplainableExerciseEngine:
         self._last_voice_time = 0.0
         self._last_voice_code = ""
         self._last_rep_record: Optional[RepRecord] = None
+        self._latest_landmarks: Optional[Sequence[Landmark]] = None
 
     def _reset_rep_extrema(self, current_primary: float, now: float = 0.0) -> None:
         self._rep_min_primary = current_primary
@@ -397,6 +425,7 @@ class ExplainableExerciseEngine:
     ) -> FrameAnalysis:
         """Analyze one pose frame and return live detection, guidance, and trends."""
         now = timestamp if timestamp is not None else time.time()
+        self._latest_landmarks = landmarks
 
         if self.exercise == "squat":
             return self._analyze_squat(landmarks, now)
@@ -435,6 +464,11 @@ class ExplainableExerciseEngine:
     ) -> Optional[str]:
         if rep_completed is not None:
             if rep_completed.is_clean:
+                streak = self.tracker.current_clean_streak()
+                if streak in (3, 5, 10) and now - self._last_voice_time >= 2.2:
+                    self._last_voice_time = now
+                    self._last_voice_code = f"streak_{streak}"
+                    return f"{streak} clean reps in a row! Keep it up."
                 if now - self._last_voice_time >= 2.2:
                     self._last_voice_time = now
                     self._last_voice_code = "clean_rep"
@@ -1083,6 +1117,48 @@ class ExplainableExerciseEngine:
 
         return self._build_frame_analysis(elbow_angle, upper_arm_swing, live_issues, completed_rep, now, {"elbow_angle": elbow_angle, "upper_arm_swing": upper_arm_swing})
 
+    def _compute_symmetry(self, landmarks: Optional[Sequence[Landmark]]) -> Tuple[float, float, str]:
+        """Return (symmetry_pct, bias [-1..+1], label) comparing left vs right joint angles."""
+        if not landmarks or len(landmarks) < 33:
+            return 100.0, 0.0, "Waiting"
+
+        if self.exercise in ("squat", "lunge"):
+            req = ("left_hip", "left_knee", "left_ankle", "right_hip", "right_knee", "right_ankle")
+            if not has_required_visibility(landmarks, req, threshold=0.35):
+                return 100.0, 0.0, "Side View"
+            lk = calculate_angle(landmarks[LANDMARK_INDEX["left_hip"]], landmarks[LANDMARK_INDEX["left_knee"]], landmarks[LANDMARK_INDEX["left_ankle"]])
+            rk = calculate_angle(landmarks[LANDMARK_INDEX["right_hip"]], landmarks[LANDMARK_INDEX["right_knee"]], landmarks[LANDMARK_INDEX["right_ankle"]])
+            diff = lk - rk  # >0 means right bent deeper (smaller angle)
+            if self.exercise == "lunge":
+                # In lunges front/back leg intentionally differ; compare hip level symmetry instead
+                hip_y_diff = (landmarks[LANDMARK_INDEX["left_hip"]].y - landmarks[LANDMARK_INDEX["right_hip"]].y) * 180.0
+                abs_d = abs(hip_y_diff)
+                pct = max(40.0, min(100.0, 100.0 - abs_d * 2.5))
+                bias = max(-1.0, min(1.0, hip_y_diff / 18.0))
+                lbl = f"Hips Balanced ({pct:.0f}%)" if abs_d < 5.0 else f"Hip Tilt {abs_d:.0f}%"
+                return round(pct, 1), round(bias, 2), lbl
+            abs_d = abs(diff)
+            pct = max(35.0, min(100.0, 100.0 - abs_d * 2.2))
+            bias = max(-1.0, min(1.0, diff / 25.0))
+            if abs_d <= 6.0:
+                return round(pct, 1), round(bias, 2), f"Balanced ({pct:.0f}%)"
+            side = "Right" if diff > 0 else "Left"
+            return round(pct, 1), round(bias, 2), f"{side} deeper (+{abs_d:.0f} deg)"
+
+        req = ("left_shoulder", "left_elbow", "left_wrist", "right_shoulder", "right_elbow", "right_wrist")
+        if has_required_visibility(landmarks, req, threshold=0.35):
+            le = calculate_angle(landmarks[LANDMARK_INDEX["left_shoulder"]], landmarks[LANDMARK_INDEX["left_elbow"]], landmarks[LANDMARK_INDEX["left_wrist"]])
+            re = calculate_angle(landmarks[LANDMARK_INDEX["right_shoulder"]], landmarks[LANDMARK_INDEX["right_elbow"]], landmarks[LANDMARK_INDEX["right_wrist"]])
+            diff = le - re
+            abs_d = abs(diff)
+            if self.exercise == "bicep_curl" and abs_d > 35.0:
+                return 100.0, 0.0, "Single-Arm Mode"
+            pct = max(35.0, min(100.0, 100.0 - abs_d * 2.0))
+            bias = max(-1.0, min(1.0, diff / 25.0))
+            lbl = f"Balanced ({pct:.0f}%)" if abs_d <= 7.0 else f"{'Right' if diff > 0 else 'Left'} +{abs_d:.0f} deg"
+            return round(pct, 1), round(bias, 2), lbl
+        return 100.0, 0.0, "Side View"
+
     def _build_frame_analysis(
         self,
         primary_angle: float,
@@ -1095,6 +1171,7 @@ class ExplainableExerciseEngine:
         trends = self.tracker.compute_trends()
         highlighted = sorted({issue.joint_group for issue in live_issues})
         voice_prompt = self._pick_voice_prompt(live_issues, completed_rep, now)
+        sym_pct, sym_bias, sym_label = self._compute_symmetry(self._latest_landmarks)
 
         if completed_rep is not None:
             if completed_rep.is_clean:
@@ -1137,6 +1214,11 @@ class ExplainableExerciseEngine:
             fatigue_insight=self.tracker.compute_fatigue_drift(),
             cue_stats=self.tracker.compute_cue_effectiveness(),
             is_worst_moment=self._frame_is_worst_moment,
+            symmetry_pct=sym_pct,
+            symmetry_bias=sym_bias,
+            symmetry_label=sym_label,
+            clean_streak=self.tracker.current_clean_streak(),
+            best_clean_streak=self.tracker.best_clean_streak(),
         )
 
 

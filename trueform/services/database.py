@@ -69,6 +69,28 @@ class IssueSnapshotRow:
     snapshot_path: str
 
 
+@dataclass(frozen=True)
+class SessionTrendPoint:
+    """Single chronological session summary point for multi-session trend charts."""
+
+    session_id: int
+    label: str
+    clean_pct: float
+    avg_form_score: float
+
+
+@dataclass(frozen=True)
+class UserMilestones:
+    """Personal bests and streak achievements across saved workouts."""
+
+    total_sessions: int
+    total_reps: int
+    total_clean_reps: int
+    best_clean_streak: int
+    workout_day_streak: int
+    personal_bests: Dict[str, float]
+
+
 class Database:
     """Thread-safe SQLite repository for TrueForm workout tracking."""
 
@@ -507,3 +529,81 @@ class Database:
                 f"{latest_clean:.0f}%. Focus on: {latest.top_issue_title}."
             )
         return f"Across sessions: holding steady at {latest_clean:.0f}% clean reps."
+
+    def get_exercise_trend_series(
+        self,
+        user_id: int,
+        exercise: Optional[str] = None,
+        limit: int = 20,
+    ) -> List[SessionTrendPoint]:
+        """Return chronological clean-rep % and avg score series for multi-session charts."""
+        sessions = self.get_user_sessions(user_id, exercise=exercise, limit=limit)
+        points: List[SessionTrendPoint] = []
+        for idx, s in enumerate(reversed(sessions), start=1):
+            clean_pct = (s.clean_reps / max(s.total_reps, 1)) * 100.0
+            date_lbl = s.created_at[5:10] if len(s.created_at) >= 10 else f"S{idx}"
+            points.append(
+                SessionTrendPoint(
+                    session_id=s.session_id,
+                    label=f"#{idx} ({date_lbl})",
+                    clean_pct=round(clean_pct, 1),
+                    avg_form_score=round(s.avg_form_score, 1),
+                )
+            )
+        return points
+
+    def get_user_milestones(self, user_id: int) -> UserMilestones:
+        """Compute personal-best scores per exercise, total reps, and clean/day streaks."""
+        sessions = self.get_user_sessions(user_id, limit=200)
+        if not sessions:
+            return UserMilestones(0, 0, 0, 0, 0, {})
+
+        total_reps = sum(s.total_reps for s in sessions)
+        total_clean = sum(s.clean_reps for s in sessions)
+        personal_bests: Dict[str, float] = {}
+        days = set()
+        for s in sessions:
+            personal_bests[s.exercise] = max(personal_bests.get(s.exercise, 0.0), s.avg_form_score)
+            if len(s.created_at) >= 10:
+                days.add(s.created_at[:10])
+
+        # Longest consecutive clean-rep streak across all saved rep logs
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT rl.is_clean
+                FROM rep_logs rl
+                JOIN workout_sessions ws ON ws.id = rl.session_id
+                WHERE ws.user_id = ?
+                ORDER BY ws.id ASC, rl.rep_index ASC
+                """,
+                (user_id,),
+            ).fetchall()
+        best_streak = 0
+        cur_streak = 0
+        for r in rows:
+            if int(r["is_clean"]) == 1:
+                cur_streak += 1
+                best_streak = max(best_streak, cur_streak)
+            else:
+                cur_streak = 0
+
+        # Consecutive active days ending at the latest workout date
+        sorted_days = sorted(days, reverse=True)
+        day_streak = 1 if sorted_days else 0
+        for i in range(len(sorted_days) - 1):
+            d0 = datetime.fromisoformat(sorted_days[i]).date()
+            d1 = datetime.fromisoformat(sorted_days[i + 1]).date()
+            if (d0 - d1).days == 1:
+                day_streak += 1
+            else:
+                break
+
+        return UserMilestones(
+            total_sessions=len(sessions),
+            total_reps=total_reps,
+            total_clean_reps=total_clean,
+            best_clean_streak=best_streak,
+            workout_day_streak=day_streak,
+            personal_bests=personal_bests,
+        )

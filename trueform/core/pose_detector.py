@@ -25,14 +25,24 @@ class PoseDetector:
         self,
         min_detection_confidence: float = 0.55,
         min_tracking_confidence: float = 0.55,
+        lazy: bool = False,
     ) -> None:
-        self._mode = "unavailable"
+        self._det_conf = min_detection_confidence
+        self._track_conf = min_tracking_confidence
+        self._mode = "lazy" if lazy else "unavailable"
         self._pose = None
         self._landmarker = None
         self._mp_image_cls = None
         self._mp_image_format = None
         self._init_error: Optional[str] = None
-        self._initialize(min_detection_confidence, min_tracking_confidence)
+        if not lazy:
+            self._initialize(min_detection_confidence, min_tracking_confidence)
+
+    def ensure_ready(self) -> bool:
+        """Initialize MediaPipe Pose on demand if constructed with lazy=True."""
+        if self._mode == "lazy":
+            self._initialize(self._det_conf, self._track_conf)
+        return self.is_ready
 
     def _initialize(self, det_conf: float, track_conf: float) -> None:
         try:
@@ -91,7 +101,7 @@ class PoseDetector:
 
     def detect(self, frame_bgr: np.ndarray) -> Optional[List[Landmark]]:
         """Run pose estimation on a BGR frame and return 33 normalized Landmarks."""
-        if not self.is_ready:
+        if not self.ensure_ready():
             return None
 
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
