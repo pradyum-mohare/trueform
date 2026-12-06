@@ -93,7 +93,20 @@ def generate_recommendations(db: Database, user_id: int) -> List[ExerciseRecomme
             )
         )
 
-    # 3. Core conditioning recommendation if push-up or squat issues involve hip/torso
+    # 3. Highlight highest-impact coaching cue from Cue-to-Correction tracking
+    effective_cues = db.get_effective_cues(user_id)
+    if effective_cues:
+        best = effective_cues[0]
+        recs.append(
+            ExerciseRecommendation(
+                exercise=sessions[0].exercise,
+                title=f"Your Most Effective Cue ({best['avg_effectiveness']:.0f}% success)",
+                reason=f"For {best['issue_title']}, you corrected fastest after hearing: \"{best['cue_text']}\".",
+                suggested_target="Keep Voice Coach enabled to reinforce this cue",
+            )
+        )
+
+    # 4. Core conditioning recommendation if push-up or squat issues involve hip/torso
     if any(i.issue_code in ("hip_sag", "excessive_forward_lean", "forward_torso_lean") for i in issues):
         recs.append(
             ExerciseRecommendation(

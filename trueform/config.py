@@ -8,6 +8,8 @@ from typing import Dict, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT_DIR / "data"
+SNAPSHOTS_DIR = DATA_DIR / "snapshots"
+REPORTS_DIR = DATA_DIR / "reports"
 ASSETS_DIR = ROOT_DIR / "assets"
 MODELS_DIR = ASSETS_DIR / "models"
 DB_PATH = DATA_DIR / "trueform.db"
@@ -15,8 +17,10 @@ FIREBASE_CONFIG_PATH = ROOT_DIR / "firebase_config.json"
 
 
 def ensure_directories() -> None:
-    """Create local data and model directories if they do not exist."""
+    """Create local data, snapshot, report, and model directories if they do not exist."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
 

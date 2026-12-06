@@ -3,9 +3,9 @@
 TrueForm is a Windows PC desktop application powered by Python, OpenCV, MediaPipe Pose, NumPy, Scikit-learn, PySide6, SQLite, and offline voice coaching (`pyttsx3`), with an optional FastAPI backend and Firebase Firestore sync adapter.
 
 ## Unique Feature: Explainable Exercise Correction
-1. **Detect the form issue**: Analyzes 33 MediaPipe body landmarks, smoothed joint angles, and exercise-specific biomechanical posture rules (e.g., *"Squat depth is below the selected reference range (112 deg vs <= 95 deg)."*).
-2. **Explain how to improve**: Delivers clear visual highlights on the problematic joint and actionable voice/text coaching cues (e.g., *"Try lowering your hips a little further, if comfortable."*).
-3. **Track improvement**: Records per-rep errors in SQLite and compares blocks over time (e.g., *"Shallow Squat Depth occurred in 4 of the first 5 reps, then 2 of the next 5 — improving!"*) as well as across sessions.
+1. **Detect the form issue**: Analyzes 33 MediaPipe body landmarks, smoothed joint angles, adaptive personal calibration thresholds, and Scikit-learn ML form-quality regression with feature attribution.
+2. **Explain how to improve**: Renders a live **Ghost Pose Target Overlay** on the video canvas, highlights affected joints, captures automatic **Mistake Snapshots** at the worst frame of faulty reps, and speaks actionable coaching cues.
+3. **Track improvement**: Records per-rep errors, **eccentric/concentric tempo & fatigue-drift**, and **cue-to-correction effectiveness** in SQLite—comparing blocks over time (e.g., *"Shallow Squat Depth occurred in 4 of the first 5 reps, then 2 of the next 5 — improving!"*) and exporting standalone **HTML Workout Report Cards**.
 
 ## Supported Exercises
 - **Squat** (depth, forward torso lean, knee symmetry)

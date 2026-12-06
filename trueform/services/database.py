@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 from trueform.config import DB_PATH, ensure_directories
-from trueform.core.explainable_engine import RepRecord
+from trueform.core.calibration import CalibrationProfile
+from trueform.core.explainable_engine import CueEffectivenessStat, RepRecord
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,8 @@ class WorkoutSessionSummary:
     top_issue_title: str
     improvement_note: str
     created_at: str
+    fatigue_note: str = ""
+    cue_summary: str = ""
 
 
 @dataclass(frozen=True)
@@ -48,6 +51,22 @@ class IssueStatRow:
     issue_title: str
     occurrences: int
     last_tip: str
+
+
+@dataclass(frozen=True)
+class IssueSnapshotRow:
+    """Individual rep issue row with optional saved JPEG snapshot path."""
+
+    rep_index: int
+    exercise: str
+    issue_code: str
+    issue_title: str
+    severity: str
+    observed_value: float
+    reference_range: str
+    explanation: str
+    improvement_tip: str
+    snapshot_path: str
 
 
 class Database:
@@ -89,6 +108,8 @@ class Database:
                     duration_seconds REAL NOT NULL,
                     top_issue_title TEXT NOT NULL DEFAULT 'None',
                     improvement_note TEXT NOT NULL DEFAULT '',
+                    fatigue_note TEXT NOT NULL DEFAULT '',
+                    cue_summary TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
                 );
@@ -115,10 +136,40 @@ class Database:
                     reference_range TEXT NOT NULL,
                     explanation TEXT NOT NULL,
                     improvement_tip TEXT NOT NULL,
+                    snapshot_path TEXT NOT NULL DEFAULT '',
+                    FOREIGN KEY (session_id) REFERENCES workout_sessions(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS user_calibrations (
+                    user_id INTEGER PRIMARY KEY,
+                    calibration_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS cue_outcomes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    issue_code TEXT NOT NULL,
+                    issue_title TEXT NOT NULL,
+                    cue_text TEXT NOT NULL,
+                    improved_reps INTEGER NOT NULL,
+                    evaluated_reps INTEGER NOT NULL,
+                    effectiveness_pct REAL NOT NULL,
                     FOREIGN KEY (session_id) REFERENCES workout_sessions(id) ON DELETE CASCADE
                 );
                 """
             )
+            self._ensure_column(conn, "workout_sessions", "fatigue_note", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "workout_sessions", "cue_summary", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "form_issues", "snapshot_path", "TEXT NOT NULL DEFAULT ''")
+
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+        cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     def create_user(
         self,
@@ -176,8 +227,11 @@ class Database:
         reps: Sequence[RepRecord],
         duration_seconds: float,
         improvement_note: str = "",
+        fatigue_note: str = "",
+        cue_stats: Optional[Sequence[CueEffectivenessStat]] = None,
+        rep_snapshots: Optional[Dict[int, Path]] = None,
     ) -> int:
-        """Persist a completed workout set along with every rep and detected form issue."""
+        """Persist a completed workout set along with reps, snapshots, and cue stats."""
         total_reps = len(reps)
         clean_reps = sum(1 for r in reps if r.is_clean)
         avg_score = (sum(r.form_score for r in reps) / total_reps) if total_reps else 0.0
@@ -187,6 +241,8 @@ class Database:
             for issue in r.issues:
                 issue_counts[issue.title] = issue_counts.get(issue.title, 0) + 1
         top_issue = max(issue_counts.items(), key=lambda kv: kv[1])[0] if issue_counts else "Clean Form"
+        cue_summary = "; ".join(c.summary_text for c in (cue_stats or []))[:260]
+        snap_map = rep_snapshots or {}
 
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
@@ -194,9 +250,9 @@ class Database:
                 """
                 INSERT INTO workout_sessions (
                     user_id, exercise, total_reps, clean_reps, avg_form_score,
-                    duration_seconds, top_issue_title, improvement_note, created_at
+                    duration_seconds, top_issue_title, improvement_note, fatigue_note, cue_summary, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     user_id,
@@ -207,6 +263,8 @@ class Database:
                     round(duration_seconds, 1),
                     top_issue,
                     improvement_note,
+                    fatigue_note,
+                    cue_summary,
                     now,
                 ),
             )
@@ -220,14 +278,15 @@ class Database:
                     """,
                     (session_id, r.rep_index, 1 if r.is_clean else 0, r.form_score, json.dumps(r.metrics)),
                 )
+                snap_str = str(snap_map[r.rep_index]) if r.rep_index in snap_map else ""
                 for issue in r.issues:
                     conn.execute(
                         """
                         INSERT INTO form_issues (
                             session_id, rep_index, exercise, issue_code, issue_title,
-                            severity, observed_value, reference_range, explanation, improvement_tip
+                            severity, observed_value, reference_range, explanation, improvement_tip, snapshot_path
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             session_id,
@@ -240,8 +299,30 @@ class Database:
                             issue.reference_range,
                             issue.detection_summary,
                             issue.improvement_tip,
+                            snap_str,
                         ),
                     )
+
+            for cs in (cue_stats or []):
+                conn.execute(
+                    """
+                    INSERT INTO cue_outcomes (
+                        session_id, user_id, issue_code, issue_title, cue_text,
+                        improved_reps, evaluated_reps, effectiveness_pct
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        session_id,
+                        user_id,
+                        cs.issue_code,
+                        cs.issue_title,
+                        cs.cue_text,
+                        cs.improved_reps,
+                        cs.evaluated_reps,
+                        cs.effectiveness_pct,
+                    ),
+                )
         return session_id
 
     def get_user_sessions(
@@ -274,8 +355,108 @@ class Database:
                 top_issue_title=row["top_issue_title"],
                 improvement_note=row["improvement_note"],
                 created_at=row["created_at"],
+                fatigue_note=row["fatigue_note"] if "fatigue_note" in row.keys() else "",
+                cue_summary=row["cue_summary"] if "cue_summary" in row.keys() else "",
             )
             for row in rows
+        ]
+
+    def save_calibration(self, user_id: int, profile: CalibrationProfile) -> None:
+        """Persist user-specific mobility and limb-proportion calibration."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO user_calibrations (user_id, calibration_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    calibration_json = excluded.calibration_json,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, json.dumps(profile.to_dict()), now),
+            )
+
+    def get_calibration(self, user_id: int) -> CalibrationProfile:
+        """Load saved calibration profile for a user, or defaults if none exists."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT calibration_json FROM user_calibrations WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        if not row:
+            return CalibrationProfile()
+        try:
+            return CalibrationProfile.from_dict(json.loads(row["calibration_json"]))
+        except Exception:
+            return CalibrationProfile()
+
+    def get_session_issue_snapshots(self, session_id: int) -> List[IssueSnapshotRow]:
+        """Return all logged issues (with snapshot image paths) for a workout session."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT rep_index, exercise, issue_code, issue_title, severity,
+                       observed_value, reference_range, explanation, improvement_tip, snapshot_path
+                FROM form_issues
+                WHERE session_id = ?
+                ORDER BY rep_index ASC, id ASC
+                """,
+                (session_id,),
+            ).fetchall()
+        return [
+            IssueSnapshotRow(
+                rep_index=int(r["rep_index"]),
+                exercise=r["exercise"],
+                issue_code=r["issue_code"],
+                issue_title=r["issue_title"],
+                severity=r["severity"],
+                observed_value=float(r["observed_value"]),
+                reference_range=r["reference_range"],
+                explanation=r["explanation"],
+                improvement_tip=r["improvement_tip"],
+                snapshot_path=r["snapshot_path"],
+            )
+            for r in rows
+        ]
+
+    def get_session_rep_scores(self, session_id: int) -> List[Dict[str, object]]:
+        """Return per-rep scores and clean flags for a saved workout session."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT rep_index, is_clean, form_score, metrics_json FROM rep_logs WHERE session_id = ? ORDER BY rep_index ASC",
+                (session_id,),
+            ).fetchall()
+        return [
+            {
+                "rep_index": int(r["rep_index"]),
+                "is_clean": bool(r["is_clean"]),
+                "form_score": float(r["form_score"]),
+                "metrics": json.loads(r["metrics_json"]),
+            }
+            for r in rows
+        ]
+
+    def get_effective_cues(self, user_id: int) -> List[Dict[str, object]]:
+        """Return average cue effectiveness grouped by cue_text for personalized coaching."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT issue_title, cue_text, AVG(effectiveness_pct) AS avg_eff, COUNT(*) AS uses
+                FROM cue_outcomes
+                WHERE user_id = ?
+                GROUP BY issue_title, cue_text
+                ORDER BY avg_eff DESC, uses DESC
+                """,
+                (user_id,),
+            ).fetchall()
+        return [
+            {
+                "issue_title": r["issue_title"],
+                "cue_text": r["cue_text"],
+                "avg_effectiveness": round(float(r["avg_eff"]), 1),
+                "uses": int(r["uses"]),
+            }
+            for r in rows
         ]
 
     def get_issue_breakdown(self, user_id: int, exercise: Optional[str] = None) -> List[IssueStatRow]:

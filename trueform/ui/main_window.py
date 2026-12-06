@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from trueform.config import EXERCISE_ORDER, EXERCISES
+from trueform.core.calibration import BodyCalibrator
 from trueform.core.explainable_engine import (
     ExplainableExerciseEngine,
     FrameAnalysis,
@@ -38,6 +39,7 @@ from trueform.core.visualizer import create_demo_canvas, draw_pose_overlay
 from trueform.services.auth import AuthService
 from trueform.services.database import Database, UserAccount
 from trueform.services.firebase_sync import FirebaseSyncAdapter
+from trueform.services.snapshots import SnapshotManager
 from trueform.services.voice import VoiceCoach
 from trueform.ui.auth_dialog import AuthDialog
 from trueform.ui.history_view import HistoryAndRecommendationsView
@@ -64,7 +66,11 @@ class MainWindow(QMainWindow):
         self.pose_detector = pose_detector or PoseDetector()
         self.ml_classifier = ml_classifier or ExerciseMLClassifier()
         self.voice_coach = voice_coach or VoiceCoach(enabled=True)
-        self.engine = ExplainableExerciseEngine(exercise="squat")
+        self.calibration = self.db.get_calibration(self.user.user_id)
+        self.calibrator = BodyCalibrator()
+        self._calibrating = False
+        self.snapshot_mgr = SnapshotManager()
+        self.engine = ExplainableExerciseEngine(exercise="squat", calibration=self.calibration)
 
         self._capture: Optional[cv2.VideoCapture] = None
         self._source_mode: str = "idle"  # "idle" | "webcam" | "video" | "demo"
@@ -177,6 +183,12 @@ class MainWindow(QMainWindow):
         self.reset_btn = QPushButton("Reset Set")
         self.reset_btn.clicked.connect(self._reset_set)
 
+        self.calibrate_btn = QPushButton("Calibrate Form")
+        self.calibrate_btn.clicked.connect(self._start_calibration)
+
+        self.ghost_cb = QCheckBox("Ghost Target")
+        self.ghost_cb.setChecked(True)
+
         self.voice_cb = QCheckBox("Voice Coach")
         self.voice_cb.setChecked(True)
         self.voice_cb.toggled.connect(self.voice_coach.set_enabled)
@@ -186,7 +198,9 @@ class MainWindow(QMainWindow):
         ctrl_lay.addWidget(self.demo_btn)
         ctrl_lay.addWidget(self.stop_btn)
         ctrl_lay.addStretch()
+        ctrl_lay.addWidget(self.ghost_cb)
         ctrl_lay.addWidget(self.voice_cb)
+        ctrl_lay.addWidget(self.calibrate_btn)
         ctrl_lay.addWidget(self.reset_btn)
         ctrl_lay.addWidget(self.save_btn)
         layout.addWidget(controls)
@@ -269,11 +283,16 @@ class MainWindow(QMainWindow):
         self.trend_lbl.setWordWrap(True)
         self.trend_lbl.setStyleSheet("color: #F4F8FC; font-weight: 600;")
 
+        self.fatigue_lbl = QLabel("Tempo & Cue Response: Ready")
+        self.fatigue_lbl.setObjectName("SubtitleLabel")
+        self.fatigue_lbl.setWordWrap(True)
+
         self.rep_chart = RepImprovementChart()
         self.rep_feed = QListWidget()
 
         trk_lay.addWidget(p3_hdr)
         trk_lay.addWidget(self.trend_lbl)
+        trk_lay.addWidget(self.fatigue_lbl)
         trk_lay.addWidget(self.rep_chart)
         trk_lay.addWidget(QLabel("Per-Rep Explainable Feedback Log:"))
         trk_lay.addWidget(self.rep_feed, stretch=1)
@@ -296,8 +315,11 @@ class MainWindow(QMainWindow):
         dlg = AuthDialog(self.auth_service, self)
         if dlg.exec() and dlg.selected_user is not None:
             self.user = dlg.selected_user
+            self.calibration = self.db.get_calibration(self.user.user_id)
+            self.engine.set_calibration(self.calibration)
             self._refresh_user_header()
             self.history_view.set_user(self.user)
+            self._reset_session_views()
 
     def _launch_exercise_from_rec(self, exercise_key: str) -> None:
         idx = self.exercise_combo.findData(exercise_key)
@@ -320,16 +342,42 @@ class MainWindow(QMainWindow):
         self._session_start_time = time.time()
         self._last_recorded_rep_index = 0
         self._demo_tick = 0
+        self.snapshot_mgr.reset()
         self.reps_card.set_value("0", f"{spec.display_name} reps")
         self.angle_card.set_value("-- deg", spec.primary_angle_name)
         self.score_card.set_value("100%", "Ready")
         self.ml_card.set_value("Ready", f"Pose: {self.pose_detector.backend_name}")
         self.detect_lbl.setText(f"Ready for {spec.display_name}")
         self.improve_lbl.setText(spec.summary)
-        self.rule_lbl.setText(f"Reference range: {spec.target_range_text}")
+        self.rule_lbl.setText(f"{self.calibration.notes}  |  Base: {spec.target_range_text}")
         self.trend_lbl.setText("Complete reps to compare early vs recent form (e.g. first 5 vs next 5 reps).")
+        self.fatigue_lbl.setText("Tempo & Cue Response: Waiting for 4+ reps...")
         self.rep_chart.set_reps([])
         self.rep_feed.clear()
+
+    def _start_calibration(self) -> None:
+        """Calibrate limb proportions and comfortable ROM from 20 live frames or test pose."""
+        self.calibrator.reset()
+        if self._source_mode in ("webcam", "video", "demo"):
+            self._calibrating = True
+            self.detect_lbl.setText("Calibrating body proportions & mobility (0/20 frames)...")
+            self.voice_coach.speak("Perform one comfortable rep or hold still to calibrate your form.")
+            return
+
+        # If idle, run a quick proportion calibration over synthetic baseline and inform user
+        for i in range(20):
+            lms = generate_demo_landmarks(self.engine.exercise, i / 20.0, fault_mode=False)
+            self.calibrator.add_frame(lms)
+        self.calibration = self.calibrator.build_profile(self.engine.exercise)
+        self.engine.set_calibration(self.calibration)
+        self.db.save_calibration(self.user.user_id, self.calibration)
+        self.rule_lbl.setText(self.calibration.notes)
+        QMessageBox.information(
+            self,
+            "Form Calibrated",
+            f"Saved personalized calibration for {self.user.display_name}:\n\n{self.calibration.notes}\n\n"
+            "Tip: Click 'Calibrate Form' while Webcam is active to calibrate to your exact live camera pose!",
+        )
 
     def _stop_source(self) -> None:
         self._timer.stop()
@@ -439,16 +487,42 @@ class MainWindow(QMainWindow):
         landmarks,
         analysis: FrameAnalysis,
     ) -> None:
+        if self._calibrating and landmarks:
+            self.calibrator.add_frame(landmarks)
+            cnt = self.calibrator.sample_count
+            self.detect_lbl.setText(f"Calibrating body proportions & mobility ({cnt}/20 frames)...")
+            if cnt >= 20:
+                self._calibrating = False
+                self.calibration = self.calibrator.build_profile(self.engine.exercise)
+                self.engine.set_calibration(self.calibration)
+                self.db.save_calibration(self.user.user_id, self.calibration)
+                self.rule_lbl.setText(self.calibration.notes)
+                self.voice_coach.speak("Calibration complete. Your personal targets are active.")
+
         ml_label: Optional[str] = None
         ml_conf: Optional[float] = None
+        ml_quality_text: Optional[str] = None
         if landmarks and len(landmarks) >= 33:
             pred = self.ml_classifier.predict(landmarks)
             ml_label = pred.predicted_exercise
             ml_conf = pred.confidence
+            q_res = self.ml_classifier.evaluate_form_quality(analysis.exercise, landmarks)
+            ml_quality_text = q_res.summary_text
             ml_disp = EXERCISES[ml_label].display_name if ml_label in EXERCISES else ml_label
-            self.ml_card.set_value(ml_disp, f"{ml_conf * 100:.0f}% confidence", "#7CC4FF")
+            self.ml_card.set_value(f"{ml_disp} ({q_res.ml_quality_score:.0f}%)", q_res.summary_text, "#7CC4FF")
 
-        annotated = draw_pose_overlay(frame_bgr, landmarks, analysis, ml_label, ml_conf)
+        annotated = draw_pose_overlay(
+            frame_bgr,
+            landmarks,
+            analysis,
+            ml_label,
+            ml_conf,
+            ml_quality_text=ml_quality_text,
+            show_ghost=self.ghost_cb.isChecked(),
+        )
+        if analysis.is_visible and analysis.phase not in ("ready", "standing", "top plank", "extended"):
+            self.snapshot_mgr.record_candidate_frame(annotated, force=analysis.is_worst_moment)
+
         rgb = cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB)
         h, w, ch = rgb.shape
         qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888)
@@ -486,12 +560,19 @@ class MainWindow(QMainWindow):
         if analysis.last_completed_rep is not None and analysis.last_completed_rep.rep_index > self._last_recorded_rep_index:
             rep = analysis.last_completed_rep
             self._last_recorded_rep_index = rep.rep_index
+            snap_path = self.snapshot_mgr.finalize_rep_snapshot(
+                rep.rep_index,
+                self.engine.exercise,
+                has_issue=not rep.is_clean,
+            )
+            tempo_tag = f" ({rep.eccentric_sec:.1f}s down)" if rep.eccentric_sec > 0.05 else ""
             if rep.is_clean:
-                entry = f"Rep #{rep.rep_index} [CLEAN - {rep.form_score:.0f}%] Great alignment & depth."
+                entry = f"Rep #{rep.rep_index} [CLEAN - {rep.form_score:.0f}%{tempo_tag}] Great alignment & depth."
             else:
                 first_issue = rep.issues[0]
+                snap_tag = " [Snapshot Saved]" if snap_path else ""
                 entry = (
-                    f"Rep #{rep.rep_index} [ISSUE - {rep.form_score:.0f}%] "
+                    f"Rep #{rep.rep_index} [ISSUE - {rep.form_score:.0f}%{tempo_tag}]{snap_tag} "
                     f"{first_issue.title}: {first_issue.improvement_tip}"
                 )
             self.rep_feed.insertItem(0, entry)
@@ -501,6 +582,14 @@ class MainWindow(QMainWindow):
                 lines = [t.summary_text for t in analysis.improvement_trends[:2]]
                 self.trend_lbl.setText("\n".join(lines))
 
+            extra_insights = []
+            if analysis.fatigue_insight is not None:
+                extra_insights.append(analysis.fatigue_insight.summary_text)
+            if analysis.cue_stats:
+                extra_insights.append(analysis.cue_stats[0].summary_text)
+            if extra_insights:
+                self.fatigue_lbl.setText(" | ".join(extra_insights))
+
     def _save_session(self) -> None:
         reps = self.engine.tracker.reps
         if not reps:
@@ -509,6 +598,9 @@ class MainWindow(QMainWindow):
 
         trends = self.engine.tracker.compute_trends()
         note = trends[0].summary_text if trends else f"{sum(1 for r in reps if r.is_clean)}/{len(reps)} clean reps"
+        fatigue = self.engine.tracker.compute_fatigue_drift()
+        fatigue_note = fatigue.summary_text if fatigue else ""
+        cue_stats = self.engine.tracker.compute_cue_effectiveness()
         duration = max(1.0, time.time() - self._session_start_time)
 
         self.db.save_workout_session(
@@ -517,6 +609,9 @@ class MainWindow(QMainWindow):
             reps=reps,
             duration_seconds=duration,
             improvement_note=note,
+            fatigue_note=fatigue_note,
+            cue_stats=cue_stats,
+            rep_snapshots=self.snapshot_mgr.all_snapshots(),
         )
         synced = False
         if self.firebase.is_configured:

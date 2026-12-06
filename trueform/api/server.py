@@ -10,11 +10,13 @@ from pydantic import BaseModel
 from trueform.config import EXERCISES
 from trueform.core.angles import Landmark
 from trueform.core.explainable_engine import ExplainableExerciseEngine
+from trueform.core.ml_classifier import ExerciseMLClassifier
 from trueform.services.database import Database
 from trueform.services.recommendations import generate_recommendations
 
-app = FastAPI(title="TrueForm AI Backend", version="1.0.0")
+app = FastAPI(title="TrueForm AI Backend", version="1.1.0")
 _db = Database()
+_clf = ExerciseMLClassifier()
 _engines: Dict[str, ExplainableExerciseEngine] = {}
 
 
@@ -64,6 +66,7 @@ def analyze_landmarks(req: AnalyzeRequest) -> Dict[str, object]:
 
     lms = [Landmark(p.x, p.y, p.z, p.visibility) for p in req.landmarks]
     res = engine.process_landmarks(lms)
+    ml_q = _clf.evaluate_form_quality(req.exercise, lms) if len(lms) >= 33 else None
     return {
         "exercise": res.exercise,
         "rep_count": res.rep_count,
@@ -82,6 +85,9 @@ def analyze_landmarks(req: AnalyzeRequest) -> Dict[str, object]:
             for i in res.live_issues
         ],
         "improvement_trends": [t.summary_text for t in res.improvement_trends],
+        "ml_quality": ml_q.__dict__ if ml_q else None,
+        "fatigue_insight": res.fatigue_insight.summary_text if res.fatigue_insight else None,
+        "cue_effectiveness": [c.summary_text for c in res.cue_stats],
     }
 
 

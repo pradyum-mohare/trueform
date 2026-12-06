@@ -20,6 +20,7 @@ from trueform.core.angles import (
     pick_more_visible_side,
     vertical_inclination_angle,
 )
+from trueform.core.calibration import CalibrationProfile
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,9 @@ class RepRecord:
     issues: Tuple[FormIssue, ...]
     metrics: Dict[str, float]
     timestamp: float = field(default_factory=time.time)
+    eccentric_sec: float = 0.0
+    concentric_sec: float = 0.0
+    duration_sec: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -61,6 +65,31 @@ class IssueTrend:
     recent_count: int
     recent_total: int
     delta_rate: float  # negative means improved (fewer errors)
+    summary_text: str
+
+
+@dataclass(frozen=True)
+class FatigueDriftInsight:
+    """Detects tempo rushing and range-of-motion breakdown under fatigue."""
+
+    early_eccentric_sec: float
+    recent_eccentric_sec: float
+    score_delta: float
+    is_fatiguing: bool
+    summary_text: str
+
+
+@dataclass(frozen=True)
+class CueEffectivenessStat:
+    """Measures whether reps immediately after a corrective cue improved."""
+
+    issue_code: str
+    issue_title: str
+    cue_text: str
+    cue_rep_index: int
+    improved_reps: int
+    evaluated_reps: int
+    effectiveness_pct: float
     summary_text: str
 
 
@@ -83,22 +112,33 @@ class FrameAnalysis:
     voice_prompt: Optional[str]
     improvement_trends: List[IssueTrend]
     metrics: Dict[str, float]
+    fatigue_insight: Optional[FatigueDriftInsight] = None
+    cue_stats: List[CueEffectivenessStat] = field(default_factory=list)
+    is_worst_moment: bool = False
 
 
 class ImprovementTracker:
-    """Records per-rep errors and compares consecutive blocks to quantify progress."""
+    """Records per-rep errors, tempo, and cue responses to quantify progress."""
 
     def __init__(self, block_size: int = 5) -> None:
         self.block_size = block_size
         self.reps: List[RepRecord] = []
+        self._cues_issued: List[Tuple[int, str, str, str]] = []  # (after_rep_index, issue_code, issue_title, cue_text)
 
     def add_rep(self, rep: RepRecord) -> None:
         """Append a completed repetition record."""
         self.reps.append(rep)
 
+    def record_cue(self, after_rep_index: int, issue_code: str, issue_title: str, cue_text: str) -> None:
+        """Record when a corrective cue was delivered so subsequent reps can be scored."""
+        if self._cues_issued and self._cues_issued[-1][0] == after_rep_index and self._cues_issued[-1][1] == issue_code:
+            return
+        self._cues_issued.append((after_rep_index, issue_code, issue_title, cue_text))
+
     def reset(self) -> None:
-        """Clear recorded repetitions."""
+        """Clear recorded repetitions and cues."""
         self.reps.clear()
+        self._cues_issued.clear()
 
     def overall_clean_rate(self) -> float:
         """Return percentage [0, 100] of clean reps in the current session."""
@@ -189,6 +229,78 @@ class ImprovementTracker:
             )
         return trends
 
+    def compute_fatigue_drift(self) -> Optional[FatigueDriftInsight]:
+        """Detect tempo rushing and form-score drop between early and recent reps."""
+        timed = [r for r in self.reps if r.eccentric_sec > 0.05]
+        if len(timed) < 4:
+            return None
+        mid = len(timed) // 2
+        early = timed[:mid]
+        recent = timed[mid:]
+        early_ecc = sum(r.eccentric_sec for r in early) / len(early)
+        recent_ecc = sum(r.eccentric_sec for r in recent) / len(recent)
+        early_score = sum(r.form_score for r in early) / len(early)
+        recent_score = sum(r.form_score for r in recent) / len(recent)
+        score_delta = recent_score - early_score
+
+        rushing = early_ecc > 0.25 and (recent_ecc < early_ecc * 0.72)
+        fatiguing = rushing and score_delta < -5.0
+        if fatiguing:
+            summary = (
+                f"Fatigue drift detected: lowering tempo sped up from {early_ecc:.1f}s to "
+                f"{recent_ecc:.1f}s and form score dropped {abs(score_delta):.0f}% — slow down."
+            )
+        elif score_delta >= 5.0:
+            summary = (
+                f"Steady pacing: eccentric tempo held at {recent_ecc:.1f}s while form score "
+                f"improved by +{score_delta:.0f}%."
+            )
+        else:
+            summary = f"Controlled tempo: averaging {recent_ecc:.1f}s descent across recent reps."
+
+        return FatigueDriftInsight(
+            early_eccentric_sec=round(early_ecc, 2),
+            recent_eccentric_sec=round(recent_ecc, 2),
+            score_delta=round(score_delta, 1),
+            is_fatiguing=fatiguing,
+            summary_text=summary,
+        )
+
+    def compute_cue_effectiveness(self) -> List[CueEffectivenessStat]:
+        """Evaluate how often reps immediately following a corrective cue eliminated the issue."""
+        if not self._cues_issued or len(self.reps) < 2:
+            return []
+
+        stats: List[CueEffectivenessStat] = []
+        # Deduplicate by issue_code keeping the earliest cue that has follow-up reps
+        seen_codes = set()
+        for rep_idx, code, title, cue_text in self._cues_issued:
+            if code in seen_codes:
+                continue
+            follow_ups = [r for r in self.reps if rep_idx < r.rep_index <= rep_idx + 3]
+            if not follow_ups:
+                continue
+            seen_codes.add(code)
+            improved = sum(1 for r in follow_ups if all(i.code != code for i in r.issues))
+            pct = (improved / len(follow_ups)) * 100.0
+            summary = (
+                f"After '{cue_text}' on Rep {rep_idx}, {improved}/{len(follow_ups)} "
+                f"next reps corrected {title} ({pct:.0f}% effective)."
+            )
+            stats.append(
+                CueEffectivenessStat(
+                    issue_code=code,
+                    issue_title=title,
+                    cue_text=cue_text,
+                    cue_rep_index=rep_idx,
+                    improved_reps=improved,
+                    evaluated_reps=len(follow_ups),
+                    effectiveness_pct=round(pct, 1),
+                    summary_text=summary,
+                )
+            )
+        return stats
+
 
 def _make_issue(
     code: str,
@@ -217,13 +329,22 @@ def _make_issue(
 class ExplainableExerciseEngine:
     """Real-time biomechanical analyzer, rep counter, and explainable coach."""
 
-    def __init__(self, exercise: str = "squat") -> None:
+    def __init__(
+        self,
+        exercise: str = "squat",
+        calibration: Optional[CalibrationProfile] = None,
+    ) -> None:
         if exercise not in EXERCISES:
             raise ValueError(f"Unsupported exercise: {exercise}")
         self.exercise = exercise
+        self.calibration = calibration or CalibrationProfile()
         self.smoother = AngleSmoother(alpha=0.45)
         self.tracker = ImprovementTracker(block_size=5)
         self.reset()
+
+    def set_calibration(self, calibration: CalibrationProfile) -> None:
+        """Apply personalized mobility and proportion thresholds."""
+        self.calibration = calibration
 
     def set_exercise(self, exercise: str) -> None:
         """Switch the active exercise and reset rep state for the new set."""
@@ -247,6 +368,9 @@ class ExplainableExerciseEngine:
         self._rep_max_knee_diff = 0.0
         self._rep_max_swing = 0.0
         self._rep_start_ext = 180.0
+        self._rep_start_ts = 0.0
+        self._rep_bottom_ts = 0.0
+        self._frame_is_worst_moment = False
         self._plank_hold_start: Optional[float] = None
         self._plank_last_block_time: Optional[float] = None
         self._plank_block_issues: Dict[str, FormIssue] = {}
@@ -254,7 +378,7 @@ class ExplainableExerciseEngine:
         self._last_voice_code = ""
         self._last_rep_record: Optional[RepRecord] = None
 
-    def _reset_rep_extrema(self, current_primary: float) -> None:
+    def _reset_rep_extrema(self, current_primary: float, now: float = 0.0) -> None:
         self._rep_min_primary = current_primary
         self._rep_max_primary = current_primary
         self._rep_max_lean = 0.0
@@ -263,6 +387,8 @@ class ExplainableExerciseEngine:
         self._rep_max_knee_diff = 0.0
         self._rep_max_swing = 0.0
         self._rep_start_ext = current_primary
+        self._rep_start_ts = now
+        self._rep_bottom_ts = now
 
     def process_landmarks(
         self,
@@ -340,16 +466,31 @@ class ExplainableExerciseEngine:
         self.rep_count += 1
         penalty = sum(25.0 if i.severity == "critical" else 15.0 for i in issues)
         score = max(20.0, min(100.0, 100.0 - penalty))
+
+        duration = max(0.0, now - self._rep_start_ts) if self._rep_start_ts > 0 else 0.0
+        eccentric = max(0.0, self._rep_bottom_ts - self._rep_start_ts) if self._rep_bottom_ts >= self._rep_start_ts > 0 else 0.0
+        concentric = max(0.0, now - self._rep_bottom_ts) if self._rep_bottom_ts > 0 and now >= self._rep_bottom_ts else 0.0
+
+        enriched = dict(metrics)
+        if duration > 0:
+            enriched["eccentric_sec"] = round(eccentric, 2)
+            enriched["concentric_sec"] = round(concentric, 2)
+
         record = RepRecord(
             rep_index=self.rep_count,
             exercise=self.exercise,
             is_clean=(len(issues) == 0),
             form_score=round(score, 1),
             issues=tuple(issues),
-            metrics={k: round(v, 1) for k, v in metrics.items()},
+            metrics={k: round(v, 2) for k, v in enriched.items()},
             timestamp=now,
+            eccentric_sec=round(eccentric, 2),
+            concentric_sec=round(concentric, 2),
+            duration_sec=round(duration, 2),
         )
         self.tracker.add_rep(record)
+        for issue in issues:
+            self.tracker.record_cue(self.rep_count, issue.code, issue.title, issue.voice_cue)
         self._last_rep_record = record
         return record
 
@@ -373,8 +514,13 @@ class ExplainableExerciseEngine:
         knee_diff = self.smoother.update("squat_diff", abs(left_knee - right_knee))
         torso_lean = self.smoother.update("squat_lean", vertical_inclination_angle(midpoint(ls, rs), midpoint(lh, rh)))
 
+        target_depth = self.calibration.squat_target_knee
+        max_lean = self.calibration.squat_max_lean
+        self._frame_is_worst_moment = False
+
+        self._frame_is_worst_moment = False
         live_issues: List[FormIssue] = []
-        if torso_lean > 42.0 and knee_angle < 150.0:
+        if torso_lean > max_lean and knee_angle < 150.0:
             live_issues.append(
                 _make_issue(
                     "excessive_forward_lean",
@@ -382,8 +528,8 @@ class ExplainableExerciseEngine:
                     "warning",
                     "torso",
                     torso_lean,
-                    "<= 42 deg",
-                    f"Torso leaned {torso_lean:.0f} deg forward (target <= 42 deg).",
+                    f"<= {max_lean:.0f} deg",
+                    f"Torso leaned {torso_lean:.0f} deg forward (target <= {max_lean:.0f} deg).",
                     "Keep your chest proud and brace your core to stay more upright.",
                     "Keep your chest up and avoid leaning too far forward.",
                 )
@@ -407,12 +553,18 @@ class ExplainableExerciseEngine:
         if knee_angle < 145.0:
             if not self._in_active_rep:
                 self._in_active_rep = True
-                self._reset_rep_extrema(knee_angle)
+                self._reset_rep_extrema(knee_angle, now)
             self.phase = "descending" if knee_angle <= self._rep_min_primary + 3.0 else "ascending"
-            self._rep_min_primary = min(self._rep_min_primary, knee_angle)
-            self._rep_max_lean = max(self._rep_max_lean, torso_lean)
+            if knee_angle < self._rep_min_primary:
+                self._rep_min_primary = knee_angle
+                self._rep_bottom_ts = now
+                self._frame_is_worst_moment = True
+            if torso_lean > self._rep_max_lean:
+                self._rep_max_lean = torso_lean
+                if torso_lean > max_lean:
+                    self._frame_is_worst_moment = True
             self._rep_max_knee_diff = max(self._rep_max_knee_diff, knee_diff)
-            if knee_angle <= 95.0:
+            if knee_angle <= target_depth:
                 self.phase = "bottom (good depth)"
             elif knee_angle < 125.0 and self.phase == "descending":
                 live_issues.insert(
@@ -423,8 +575,8 @@ class ExplainableExerciseEngine:
                         "warning",
                         "hip",
                         knee_angle,
-                        "<= 95 deg",
-                        f"Squat depth is below the selected reference range ({knee_angle:.0f} deg vs <= 95 deg).",
+                        f"<= {target_depth:.0f} deg",
+                        f"Squat depth is below the selected reference range ({knee_angle:.0f} deg vs <= {target_depth:.0f} deg).",
                         "Try lowering your hips a little further, if comfortable.",
                         "Try lowering your hips a little further, if comfortable.",
                     ),
@@ -432,21 +584,21 @@ class ExplainableExerciseEngine:
         else:
             if self._in_active_rep and self._rep_min_primary < 138.0:
                 rep_issues: List[FormIssue] = []
-                if self._rep_min_primary > 95.0:
+                if self._rep_min_primary > target_depth:
                     rep_issues.append(
                         _make_issue(
                             "insufficient_depth",
                             "Shallow Squat Depth",
-                            "critical" if self._rep_min_primary > 112.0 else "warning",
+                            "critical" if self._rep_min_primary > target_depth + 17.0 else "warning",
                             "hip",
                             self._rep_min_primary,
-                            "<= 95 deg",
-                            f"Squat depth is below the selected reference range (min knee {self._rep_min_primary:.0f} deg vs <= 95 deg).",
+                            f"<= {target_depth:.0f} deg",
+                            f"Squat depth is below the selected reference range (min knee {self._rep_min_primary:.0f} deg vs <= {target_depth:.0f} deg).",
                             "Try lowering your hips a little further, if comfortable.",
                             "Try lowering your hips a little further on the next rep, if comfortable.",
                         )
                     )
-                if self._rep_max_lean > 42.0:
+                if self._rep_max_lean > max_lean:
                     rep_issues.append(
                         _make_issue(
                             "excessive_forward_lean",
@@ -454,7 +606,7 @@ class ExplainableExerciseEngine:
                             "warning",
                             "torso",
                             self._rep_max_lean,
-                            "<= 42 deg",
+                            f"<= {max_lean:.0f} deg",
                             f"Torso leaned {self._rep_max_lean:.0f} deg forward during descent.",
                             "Keep your chest proud and drive knees outward as you descend.",
                             "Keep your chest proud and brace your core.",
@@ -504,6 +656,7 @@ class ExplainableExerciseEngine:
         elbow_angle = self.smoother.update("pushup_elbow", calculate_angle(sh, el, wr))
         body_align = self.smoother.update("pushup_align", calculate_signed_alignment_angle(sh, hip, ank))
 
+        self._frame_is_worst_moment = False
         live_issues: List[FormIssue] = []
         if body_align < 160.0:
             live_issues.append(
@@ -534,21 +687,29 @@ class ExplainableExerciseEngine:
                 )
             )
 
+        target_elbow = self.calibration.pushup_target_elbow
+        self._frame_is_worst_moment = False
         completed_rep: Optional[RepRecord] = None
         if elbow_angle < 145.0:
             if not self._in_active_rep:
                 self._in_active_rep = True
-                self._reset_rep_extrema(elbow_angle)
+                self._reset_rep_extrema(elbow_angle, now)
             self.phase = "lowering" if elbow_angle <= self._rep_min_primary + 3.0 else "pressing"
-            self._rep_min_primary = min(self._rep_min_primary, elbow_angle)
-            self._rep_min_align = min(self._rep_min_align, body_align)
+            if elbow_angle < self._rep_min_primary:
+                self._rep_min_primary = elbow_angle
+                self._rep_bottom_ts = now
+                self._frame_is_worst_moment = True
+            if body_align < self._rep_min_align:
+                self._rep_min_align = body_align
+                if body_align < 160.0:
+                    self._frame_is_worst_moment = True
             self._rep_max_align = max(self._rep_max_align, body_align)
-            if elbow_angle <= 95.0:
+            if elbow_angle <= target_elbow:
                 self.phase = "bottom (full depth)"
         else:
             if self._in_active_rep and self._rep_min_primary < 138.0:
                 rep_issues: List[FormIssue] = []
-                if self._rep_min_primary > 95.0:
+                if self._rep_min_primary > target_elbow:
                     rep_issues.append(
                         _make_issue(
                             "insufficient_depth",
@@ -556,8 +717,8 @@ class ExplainableExerciseEngine:
                             "warning",
                             "elbow",
                             self._rep_min_primary,
-                            "<= 95 deg",
-                            f"Push-up stopped early (min elbow {self._rep_min_primary:.0f} deg vs <= 95 deg).",
+                            f"<= {target_elbow:.0f} deg",
+                            f"Push-up stopped early (min elbow {self._rep_min_primary:.0f} deg vs <= {target_elbow:.0f} deg).",
                             "Lower your chest closer to the floor until elbows bend near 90 degrees.",
                             "Lower your chest a little closer to the floor next rep.",
                         )
@@ -619,8 +780,13 @@ class ExplainableExerciseEngine:
         front_knee = self.smoother.update("lunge_knee", min(left_knee, right_knee))
         torso_lean = self.smoother.update("lunge_lean", vertical_inclination_angle(midpoint(ls, rs), midpoint(lh, rh)))
 
+        target_knee = self.calibration.lunge_target_knee
+        max_lean = self.calibration.lunge_max_lean
+        self._frame_is_worst_moment = False
+
+        self._frame_is_worst_moment = False
         live_issues: List[FormIssue] = []
-        if torso_lean > 25.0 and front_knee < 145.0:
+        if torso_lean > max_lean and front_knee < 145.0:
             live_issues.append(
                 _make_issue(
                     "forward_torso_lean",
@@ -628,8 +794,8 @@ class ExplainableExerciseEngine:
                     "warning",
                     "torso",
                     torso_lean,
-                    "<= 25 deg",
-                    f"Torso leaned {torso_lean:.0f} deg forward during the lunge (target <= 25 deg).",
+                    f"<= {max_lean:.0f} deg",
+                    f"Torso leaned {torso_lean:.0f} deg forward during the lunge (target <= {max_lean:.0f} deg).",
                     "Keep your torso tall and stack your shoulders directly over your hips.",
                     "Keep your torso upright and shoulders back.",
                 )
@@ -642,7 +808,7 @@ class ExplainableExerciseEngine:
                     "warning",
                     "knee",
                     front_knee,
-                    "72-100 deg",
+                    f"72-{target_knee:.0f} deg",
                     f"Front knee bent past 68 deg ({front_knee:.0f} deg), increasing joint stress.",
                     "Take a slightly longer step so your front shin stays closer to vertical.",
                     "Take a slightly longer step so your front knee stays behind your toes.",
@@ -653,16 +819,19 @@ class ExplainableExerciseEngine:
         if front_knee < 145.0:
             if not self._in_active_rep:
                 self._in_active_rep = True
-                self._reset_rep_extrema(front_knee)
+                self._reset_rep_extrema(front_knee, now)
             self.phase = "lowering" if front_knee <= self._rep_min_primary + 3.0 else "rising"
-            self._rep_min_primary = min(self._rep_min_primary, front_knee)
+            if front_knee < self._rep_min_primary:
+                self._rep_min_primary = front_knee
+                self._rep_bottom_ts = now
+                self._frame_is_worst_moment = True
             self._rep_max_lean = max(self._rep_max_lean, torso_lean)
-            if 72.0 <= front_knee <= 100.0:
+            if 72.0 <= front_knee <= target_knee:
                 self.phase = "bottom lunge"
         else:
             if self._in_active_rep and self._rep_min_primary < 138.0:
                 rep_issues: List[FormIssue] = []
-                if self._rep_min_primary > 100.0:
+                if self._rep_min_primary > target_knee:
                     rep_issues.append(
                         _make_issue(
                             "insufficient_depth",
@@ -670,13 +839,13 @@ class ExplainableExerciseEngine:
                             "warning",
                             "knee",
                             self._rep_min_primary,
-                            "<= 100 deg",
-                            f"Front knee only reached {self._rep_min_primary:.0f} deg (target <= 100 deg).",
+                            f"<= {target_knee:.0f} deg",
+                            f"Front knee only reached {self._rep_min_primary:.0f} deg (target <= {target_knee:.0f} deg).",
                             "Drop your back knee a little closer to the floor for a deeper lunge.",
                             "Sink a little deeper into your next lunge.",
                         )
                     )
-                if self._rep_max_lean > 25.0:
+                if self._rep_max_lean > max_lean:
                     rep_issues.append(
                         _make_issue(
                             "forward_torso_lean",
@@ -684,7 +853,7 @@ class ExplainableExerciseEngine:
                             "warning",
                             "torso",
                             self._rep_max_lean,
-                            "<= 25 deg",
+                            f"<= {max_lean:.0f} deg",
                             f"Torso leaned {self._rep_max_lean:.0f} deg forward during the lunge.",
                             "Keep your chest tall and shoulders stacked over your hips.",
                             "Stay tall through your torso.",
@@ -734,6 +903,7 @@ class ExplainableExerciseEngine:
         elbow_stack = self.smoother.update("plank_stack", vertical_inclination_angle(sh, el))
         is_horizontal = abs(sh.x - ank.x) > abs(sh.y - ank.y) * 1.15
 
+        self._frame_is_worst_moment = False
         live_issues: List[FormIssue] = []
         if is_horizontal:
             if body_align < 162.0:
@@ -779,6 +949,7 @@ class ExplainableExerciseEngine:
                 live_issues.append(issue)
                 self._plank_block_issues[issue.code] = issue
 
+            self._frame_is_worst_moment = len(live_issues) > 0
             if self._plank_hold_start is None:
                 self._plank_hold_start = now
                 self._plank_last_block_time = now
@@ -822,6 +993,7 @@ class ExplainableExerciseEngine:
         elbow_angle = self.smoother.update("curl_elbow", calculate_angle(sh, el, wr))
         upper_arm_swing = self.smoother.update("curl_swing", calculate_angle(hip, sh, el))
 
+        self._frame_is_worst_moment = False
         live_issues: List[FormIssue] = []
         if upper_arm_swing > 25.0:
             live_issues.append(
@@ -838,23 +1010,28 @@ class ExplainableExerciseEngine:
                 )
             )
 
+        target_peak = self.calibration.curl_target_peak
+        self._frame_is_worst_moment = False
         completed_rep: Optional[RepRecord] = None
         if elbow_angle < 125.0:
             if not self._in_active_rep:
                 self._in_active_rep = True
                 start_ext = self._rep_max_primary if self._rep_max_primary > 0 else 160.0
-                self._reset_rep_extrema(elbow_angle)
+                self._reset_rep_extrema(elbow_angle, now)
                 self._rep_start_ext = start_ext
             self.phase = "curling up" if elbow_angle <= self._rep_min_primary + 3.0 else "lowering"
-            self._rep_min_primary = min(self._rep_min_primary, elbow_angle)
+            if elbow_angle < self._rep_min_primary:
+                self._rep_min_primary = elbow_angle
+                self._rep_bottom_ts = now
+                self._frame_is_worst_moment = True
             self._rep_max_swing = max(self._rep_max_swing, upper_arm_swing)
-            if elbow_angle <= 50.0:
+            if elbow_angle <= target_peak:
                 self.phase = "peak contraction"
         else:
             self._rep_max_primary = max(self._rep_max_primary, elbow_angle)
             if self._in_active_rep and self._rep_min_primary < 95.0:
                 rep_issues: List[FormIssue] = []
-                if self._rep_min_primary > 50.0:
+                if self._rep_min_primary > target_peak:
                     rep_issues.append(
                         _make_issue(
                             "incomplete_curl",
@@ -862,8 +1039,8 @@ class ExplainableExerciseEngine:
                             "warning",
                             "elbow",
                             self._rep_min_primary,
-                            "<= 50 deg",
-                            f"Curl stopped at {self._rep_min_primary:.0f} deg (target <= 50 deg).",
+                            f"<= {target_peak:.0f} deg",
+                            f"Curl stopped at {self._rep_min_primary:.0f} deg (target <= {target_peak:.0f} deg).",
                             "Curl the weight a little higher toward your shoulder to complete the contraction.",
                             "Curl a little higher at the top of the rep.",
                         )
@@ -957,6 +1134,9 @@ class ExplainableExerciseEngine:
             voice_prompt=voice_prompt,
             improvement_trends=trends,
             metrics={k: round(v, 1) for k, v in metrics.items()},
+            fatigue_insight=self.tracker.compute_fatigue_drift(),
+            cue_stats=self.tracker.compute_cue_effectiveness(),
+            is_worst_moment=self._frame_is_worst_moment,
         )
 
 
