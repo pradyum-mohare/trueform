@@ -1,0 +1,20 @@
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Local runtime data & databases
+data/
+*.db
+*.sqlite3
+
+# Distribution archives
+dist/
+build/
+
+# Optional user secrets / Firebase credentials
+firebase_config.json
+.env
